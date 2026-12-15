@@ -50,6 +50,11 @@ go test -race ./...  # what review expects
 No Docker, no network, no secrets: tests run against `snstest.Server` in process, on both
 transports (gRPC over h2c and Connect over HTTPS).
 
+CI (`.github/workflows/ci.yml`, on every PR into `main` and every push to `main`) runs
+`gofmt -s -l`, `go mod tidy -diff`, `go vet ./...` and `go test -race ./...` on
+`ubuntu-latest`. It stays GitHub-hosted: the repo is public, and fork pull requests must never
+reach the estate's self-hosted runners.
+
 ## 5. How code is written here
 
 - **Transport.** `New` picks the protocol from the base URL: `http://` → native gRPC over
