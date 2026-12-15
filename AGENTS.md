@@ -23,7 +23,7 @@ is `aidenappl/sns-proto`) or any server logic (`aidenappl/sns-api`). Plan: Nexus
 
 ## 3. Project structure
 
-```
+```text
 sns.go               Client, options, transport choice, Send/GetMessage, v0 wrappers,
                      auth + retry interceptors, APIError and Connect→HTTP status mapping
 subscriptions.go     UsersClient (Delete) and SubscriptionsClient (Upsert, BatchUpsert,
