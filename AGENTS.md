@@ -4,17 +4,177 @@
 > self-hosted push notification service (sns-api.appleby.cloud). It has nothing
 > to do with Amazon's Simple Notification Service or the AWS SDK.
 
-Server code lives in `aidenappl/sns-api`; plan in Nexus project **APL-609**
-(this client: APL-612; v0 cutover: APL-640).
+## 1. What this repo is
 
-- Standard library only. Keep it that way: every backend in the estate imports it.
-- `Client` wraps `/v1` with an app-scoped `sns_` server key. `Send` always sends
-  an `Idempotency-Key` (generated when the caller gives none), which is what
-  makes its retries safe.
-- `Sender` is the interface callers depend on; `snstest.Recorder` fakes it.
-- Types mirror sns-api's `structs.Content`/`Target`. Add a field there first,
-  then here. Never remove one: older servers ignore unknown fields, but a
-  missing field silently drops data.
-- Never log the server key or device tokens.
+The Go client that app backends (ledger-api first, Trailblaze services later) use to send
+push notifications and manage push tokens through SNS. It owns the client side of the
+`sns.v1` contract: transport choice, auth, retries, client-side validation, message
+builders, a fire-and-forget notifier and a test fake. It does not own the contract (that
+is `aidenappl/sns-proto`) or any server logic (`aidenappl/sns-api`). Plan: Nexus project
+**APL-609**; this client is **APL-612**.
 
-`dev check` runs gofmt, vet and tests.
+## 2. Stack & dependencies
+
+- Go 1.26 (`go.mod`), library only, no `main`.
+- `github.com/aidenappl/sns-proto` **v0.1.0**: generated `sns.v1` messages and the
+  connect-go clients (`gen/go/sns/v1`, `snsv1connect`).
+- `connectrpc.com/connect` v1.21.1, `google.golang.org/protobuf` (pulled in by sns-proto).
+- Everything else is the standard library. Keep it that way: every backend imports this.
+
+## 3. Project structure
+
+```text
+sns.go               Client, options, transport choice, Send/GetMessage, v0 wrappers,
+                     auth + retry interceptors, APIError and Connect→HTTP status mapping
+subscriptions.go     UsersClient (Delete) and SubscriptionsClient (Upsert, BatchUpsert,
+                     Get, List, ListAll, Delete)
+types.go             Public types and the typed enums (Platform, Provider, TokenKind, …)
+convert.go           go-sns types ↔ sns.v1 proto messages and enums
+validate.go          Client-side validation with the server's limits (ValidationError)
+builders.go          Image/GIF/Audio/Video, Button + variants, From (sender), TTL
+notifier.go          Notifier: background sends that never fail the caller
+legacy_onesignal.go  REST fallback for subscriptions carrying a OneSignal id (APL-662)
+snstest/recorder.go  Recorder: a fake sns.Sender
+snstest/server.go    Server: an in-process sns.v1 server (Connect, gRPC h2c, gRPC-Web)
+                     plus the two REST routes the OneSignal fallback uses
+sns_test.go          Tests (package sns_test), against snstest.Server
+```
+
+## 4. Running, building & testing
+
+```sh
+dev check            # gofmt -w -s . && go vet ./... && go test ./...
+go test -race ./...  # what review expects
+```
+
+No Docker, no network, no secrets: tests run against `snstest.Server` in process, on both
+transports (gRPC over h2c and Connect over HTTPS).
+
+## 5. How code is written here
+
+- **Transport.** `New` picks the protocol from the base URL: `http://` → native gRPC over
+  cleartext HTTP/2 with prior knowledge (h2c), which is how LAN callers reach sns-api
+  directly (e.g. `http://10.15.10.218:8097`); `https://` → the Connect protocol, because
+  Cloudflare speaks HTTP/1.1 to the origin. `WithProtocol` overrides it. A caller-supplied
+  `WithHTTPClient` for an `http://` URL must speak h2c itself.
+- **Auth.** Every call carries `Authorization: Bearer <sns_ key>` and
+  `User-Agent: go-sns/<Version>` (interceptor). Never log the key or a device token.
+- **Retries.** A unary interceptor retries `Unavailable`, `ResourceExhausted`, `Aborted`,
+  `Internal` and status-less network failures, `WithAttempts` times (default 3), backing
+  off 400 ms, 800 ms, …. It reuses the request, so `Send`'s idempotency key (the caller's,
+  or one generated per `Send` call) is the same on every attempt.
+- **Errors.** Connect errors become `*APIError{Status, Code, Message}`, where `Status` is
+  the HTTP status REST would have answered (NotFound → 404), so v0 checks like
+  `IsNotFound` keep working. Client-side refusals are `*ValidationError` (`IsInvalid`
+  matches both). Deletes treat NotFound as success.
+- **Enums** are typed strings in REST spelling (`"ios"`, `"time-sensitive"`); `convert.go`
+  maps them to proto enums by name. An unknown value is an error, never a silent
+  UNSPECIFIED.
+- **Validation** mirrors `sns-api structs.Content.Validate` and `Target.Validate`. When the
+  server's rules change, change `validate.go` in step. The server stays the authority; the
+  rendered payload size (4 KB on APNs) is only checked there.
+- **Message shape.** `Content` is the platform-neutral core plus per-platform blocks
+  (`IOS` today). Android and Web go in as new `*AndroidOptions` / `*WebOptions` fields
+  beside `IOS`; never reshape the core.
+- **Types follow the contract.** Add a field to sns-proto first, then here. Never remove one.
+
+## 6. Domain & architecture
+
+`Client` → `snsv1connect.{Messages,Subscriptions,Users}ServiceClient` → sns-api, which
+authenticates the `sns_` key to one app and runs the same services/ operation as its REST
+twin. What sns-api serves over sns.v1 today: MessagesService `SendMessage`/`GetMessage`;
+SubscriptionsService `RegisterSubscription`, `BatchRegisterSubscriptions`,
+`GetSubscription`, `ListSubscriptions` (by external id only), `DeleteSubscription`;
+UsersService `DeleteUser`. Everything else answers Unimplemented.
+
+`Notifier` wraps any `Sender` and sends on a goroutine detached from the request's
+cancellation (with a 15 s timeout), reporting failures to `OnError` (default: a slog warn
+without user data). It never returns an error to the caller.
+
+### OneSignal fallback — remove with APL-662 (OneSignal deletion)
+
+sns.v1 deliberately has no `onesignal_id`: OneSignal is going away and must not enter the
+public contract. sns-api's REST `PUT /v1/subscriptions` and `POST /v1/subscriptions/batch`
+still store the link, so a `Subscription` with `OneSignalID` set is registered over REST
+(`legacy_onesignal.go`). `BatchUpsert` splits a batch: OneSignal rows over REST, the rest
+over sns.v1, failures reported at the caller's indices in ascending order. On APL-662:
+delete `legacy_onesignal.go`, `Subscription.OneSignalID`, the split in `BatchUpsert`, and
+the REST routes in `snstest/server.go`.
+
+### Changes from v0.1.0 (REST) — ledger-api builds unchanged
+
+Every v0.1.0 export still exists: `New`, `WithBaseURL`, `WithHTTPClient`, `WithAttempts`,
+`Send`, `GetMessage`, `RegisterSubscription(s)`, `GetSubscription`, `DeleteSubscription`,
+`DeleteUser`, `ListUserSubscriptions`, `APIError`, `IsNotFound`, `Sender`, `snstest.Recorder`.
+Source-level differences a caller can notice:
+
+- **String fields became typed strings** (`Content.Priority`, `Content.Kind`,
+  `Media.Type`, `Action.Type`, `IOSOptions.InterruptionLevel`, `Subscription.Platform`,
+  `.Environment`, `.PayloadFormat`, `SubscriptionInfo.Platform`, `.Provider`,
+  `.Environment`, `.Status`). Constants and string literals still compile; assigning a
+  `string` *variable* needs a conversion (`sns.Platform(p)`).
+- `KindAlert`, `KindBackground`, `PriorityHigh`, `PriorityNormal` are typed constants.
+- `BatchResult.Failed` is `[]BatchFailure` (it was an anonymous struct slice with the same
+  fields).
+- `MessageReport.Deliveries` is always empty: sns.v1 has no per-delivery listing yet
+  (ListDeliveries is Unimplemented). `Counts` has `queued`, `sending`, `sent`, `failed`.
+- `Send` now validates client-side first (`WithoutValidation` turns it off), so some bad
+  messages fail before the network with `*ValidationError` instead of a 400 `*APIError`.
+- `GetSubscription`/`DeleteSubscription` send a UUID-shaped ref as the id and anything else
+  as the token (sns-api treats both the same today).
+- `Version` is `0.2.0` (User-Agent only; no tag yet).
+
+### TODO — waits on sns-api (out of scope for APL-612's first slice)
+
+- `WatchMessage` (streaming delivery progress)
+- `Outcomes.Track` (server-side conversions by external id)
+- Analytics reads (message and app)
+- `Users.Get` (profile, engagement, reachability, devices) and `Users.Export`
+- `Subscriptions` Import / Export
+- `webhook.Verify` (SNS webhook signatures: timestamp tolerance, constant-time compare)
+- `IdentityToken` (ES256 signer with `kid`) and a `DryRun` option
+- `EventType` constants (with the events API)
+- `Content.Sender` renders: the field and `From` exist, but sns-api answers
+  InvalidArgument when it is set
+
+## 7. Ecosystem & related repos
+
+- `aidenappl/sns-proto`: the `sns.v1` contract and generated clients this builds on.
+- `aidenappl/sns-api`: the server (REST + Connect/gRPC/gRPC-Web on one port, h2c on the LAN).
+- `aidenappl/sns-mcp`: the agent-facing MCP server for SNS.
+- Callers: `ledger-api` (pins a go-sns commit; mirrors push tokens and sends through
+  `sns.Sender`).
+
+## 8. Operations
+
+A library: nothing deploys when it merges. Callers pick up a change by bumping their
+pin. Releases are tags (`vX.Y.Z`) and are Aiden's call.
+
+## 9. Rules & guardrails
+
+- Not AWS SNS: never add AWS SDK dependencies or naming.
+- Never log the server key, device tokens or message content (user data).
+- Never remove an exported name or field without listing it under *Changes* above.
+- Keep validation in step with sns-api; don't invent limits the server doesn't have.
+- Keep the OneSignal fallback confined to `legacy_onesignal.go`.
+
+### Nexus
+
+Work for this repo lives in Nexus namespace `appleby`, tag `repo:go-sns`. Check it before
+starting; record pain points and follow-ups there.
+
+## 10. Verification
+
+```sh
+gofmt -l .            # prints nothing
+go vet ./...
+go test -race ./...
+```
+
+Before changing an exported API, also build ledger-api against the branch
+(`replace github.com/aidenappl/go-sns => <worktree>` in a scratch modfile).
+
+## 11. Keeping this file updated
+
+Any change to structure, dependencies, the transport, exported API or the supported RPC set
+updates this file in the same change, including *Changes from v0.1.0* and the TODO list.
