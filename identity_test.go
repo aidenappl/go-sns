@@ -232,14 +232,14 @@ func TestIdentitySignerRefuses(t *testing.T) {
 		app, sub string
 		o        *IdentityOptions
 	}{
-		"ttl over 600 s":    {testApp, "u", &IdentityOptions{TTL: 601 * time.Second}},
-		"negative ttl":      {testApp, "u", &IdentityOptions{TTL: -time.Second}},
-		"fractional ttl":    {testApp, "u", &IdentityOptions{TTL: 1500 * time.Millisecond}},
-		"no app":            {"", "u", nil},
-		"no sub":            {testApp, "", nil},
-		"long sub":          {testApp, strings.Repeat("u", 256), nil},
-		"long jti":          {testApp, "u", &IdentityOptions{JTI: strings.Repeat("j", 129)}},
-		"install not uuid":  {testApp, "u", &IdentityOptions{InstallID: "sns_test_xxx"}},
+		"ttl over 600 s":   {testApp, "u", &IdentityOptions{TTL: 601 * time.Second}},
+		"negative ttl":     {testApp, "u", &IdentityOptions{TTL: -time.Second}},
+		"fractional ttl":   {testApp, "u", &IdentityOptions{TTL: 1500 * time.Millisecond}},
+		"no app":           {"", "u", nil},
+		"no sub":           {testApp, "", nil},
+		"long sub":         {testApp, strings.Repeat("u", 256), nil},
+		"long jti":         {testApp, "u", &IdentityOptions{JTI: strings.Repeat("j", 129)}},
+		"install not uuid": {testApp, "u", &IdentityOptions{InstallID: "sns_test_xxx"}},
 	} {
 		if _, err := s.Sign(c.app, c.sub, c.o); err == nil {
 			t.Errorf("%s: signed", name)
