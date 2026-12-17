@@ -50,6 +50,23 @@ notifier := sns.NewNotifier(client)
 notifier.Notify(ctx, msg) // returns at once; errors go to notifier.OnError
 ```
 
+### Identity tokens for the device SDK
+
+A device links its install to a user with an identity token the backend
+signs (ES256, at most 10 minutes, single use). Make a key pair once,
+register the public key in SNS under a kid, keep the private key secret:
+
+```go
+priv, pub, _ := sns.GenerateIdentityKey() // PKCS #8 / PKIX PEM
+// POST /admin/v1/apps/{app}/identity-keys {"kid":"backend-1","public_key_pem":…}
+
+signer, err := sns.NewIdentitySignerPEM("backend-1", priv)
+token, err := signer.Sign(appID, "user-1", &sns.IdentityOptions{
+	InstallID: installID, // optional: only this install may use it
+})
+// return token to the device; the SDK passes it to Identify
+```
+
 ## Role in the appleby.cloud ecosystem
 
 The server SDK for [SNS](https://github.com/aidenappl/sns-api) (Nexus APL-609). ledger-api

@@ -33,11 +33,14 @@ convert.go           go-sns types ↔ sns.v1 proto messages and enums
 validate.go          Client-side validation with the server's limits (ValidationError)
 builders.go          Image/GIF/Audio/Video, Button + variants, From (sender), TTL
 notifier.go          Notifier: background sends that never fail the caller
+identity.go          IdentitySigner: ES256 identity tokens for the device SDK's Identify
+                     (APL-612), GenerateIdentityKey, ParseIdentityPrivateKey
 legacy_onesignal.go  REST fallback for subscriptions carrying a OneSignal id (APL-662)
 snstest/recorder.go  Recorder: a fake sns.Sender
 snstest/server.go    Server: an in-process sns.v1 server (Connect, gRPC h2c, gRPC-Web)
                      plus the two REST routes the OneSignal fallback uses
 sns_test.go          Tests (package sns_test), against snstest.Server
+identity_test.go     Identity tokens checked by a port of sns-api's verifier
 ```
 
 ## 4. Running, building & testing
@@ -137,10 +140,27 @@ Source-level differences a caller can notice:
 - `Users.Get` (profile, engagement, reachability, devices) and `Users.Export`
 - `Subscriptions` Import / Export
 - `webhook.Verify` (SNS webhook signatures: timestamp tolerance, constant-time compare)
-- `IdentityToken` (ES256 signer with `kid`) and a `DryRun` option
+- a `DryRun` option
 - `EventType` constants (with the events API)
 - `Content.Sender` renders: the field and `From` exist, but sns-api answers
   InvalidArgument when it is set
+
+### Identity tokens (APL-612)
+
+`IdentitySigner` makes the token an app's backend hands a device so the SNS
+device SDK's `Identify` can link the install to a user. The format is
+sns-api's (AGENTS.md "Device API" there): compact JWS, header
+`{"alg":"ES256","kid":…,"typ":"JWT"}`, claims `aud` (app id), `sub`
+(external id, 1-255), `iat`, `exp` (exp - iat ≤ 600 s; default 300 s),
+`jti` (random 16 bytes hex unless `IdentityOptions.JTI`; single use per
+app), optional `install_id` (a UUID, lowercased). Signature is P-256 SHA-256
+in JOSE form (r ‖ s, 64 bytes). Keys must be P-256 (others are refused);
+`kid` 1-64 of `[A-Za-z0-9._-]`. PEM keys: PKCS #8 or SEC 1.
+`GenerateIdentityKey` returns a private PKCS #8 PEM and the public PKIX PEM
+to register (`POST /admin/v1/apps/{app}/identity-keys`). Standard library
+only. `identity_test.go` ports sns-api's verifier (96fceb68,
+`services/identitytoken.service.go`): change both together if the format
+moves.
 
 ## 7. Ecosystem & related repos
 
